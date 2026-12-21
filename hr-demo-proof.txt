@@ -1,0 +1,8 @@
+﻿=== WALLET ===
+curl: (7) Failed to connect to localhost:8080 after 2267 ms: Could not connect to server
+
+=== WEBHOOK HMAC ===
+curl: (7) Failed to connect to localhost:8080 after 2242 ms: Could not connect to server
+
+=== SOS ===
+curl: (7) Failed to connect to localhost:8080 after 2258 ms: Could not connect to server

@@ -1,4 +1,4 @@
-﻿package com.zygo.ride;
+package com.zygo.ride;
 
 import com.zygo.ride.domain.BookingEntity;
 import com.zygo.ride.domain.RideEntity;

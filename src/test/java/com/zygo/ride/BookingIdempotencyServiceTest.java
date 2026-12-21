@@ -25,6 +25,8 @@ import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.*;
@@ -41,12 +43,12 @@ class BookingIdempotencyServiceTest {
     @Mock private StringRedisTemplate redis;
     @Mock private ValueOperations<String, String> valueOps;
     @Mock private ApplicationEventPublisher events;
+    @Mock private RideEntity ride;
 
     private RideBookingService service;
     private UUID rideId;
     private UUID hostId;
     private UUID guestId;
-    private RideEntity ride;
 
     @BeforeEach
     void setUp() {
@@ -60,16 +62,25 @@ class BookingIdempotencyServiceTest {
         hostId = UUID.randomUUID();
         guestId = UUID.randomUUID();
 
-        ride = new RideEntity();
-        ride.setId(rideId);
-        ride.setHostId(hostId);
-        ride.setDepartureAt(Instant.now().plus(Duration.ofHours(2)));
-        ride.setDistanceKm(10.0);
-        ride.setFarePerKmPaise(400);
-        ride.setTotalSeats(3);
-        ride.setAvailableSeats(3);
-        ride.setAutoAccept(true);
-        ride.setStatus(RideEntity.RideStatus.SCHEDULED);
+        AtomicInteger availableSeats = new AtomicInteger(3);
+        AtomicReference<RideEntity.RideStatus> status = new AtomicReference<>(RideEntity.RideStatus.SCHEDULED);
+
+        lenient().when(ride.getId()).thenReturn(rideId);
+        lenient().when(ride.getHostId()).thenReturn(hostId);
+        lenient().when(ride.getDepartureAt()).thenReturn(Instant.now().plus(Duration.ofHours(2)));
+        lenient().when(ride.getDistanceKm()).thenReturn(10.0);
+        lenient().when(ride.getFarePerKmPaise()).thenReturn(400L);
+        lenient().when(ride.getAvailableSeats()).thenAnswer(inv -> availableSeats.get());
+        lenient().doAnswer(inv -> {
+            availableSeats.set(inv.getArgument(0));
+            return null;
+        }).when(ride).setAvailableSeats(anyInt());
+        lenient().when(ride.isAutoAccept()).thenReturn(true);
+        lenient().when(ride.getStatus()).thenAnswer(inv -> status.get());
+        lenient().doAnswer(inv -> {
+            status.set(inv.getArgument(0));
+            return null;
+        }).when(ride).setStatus(any());
 
         ConcurrentHashMap<String, BookingEntity> byKey = new ConcurrentHashMap<>();
         ConcurrentHashMap<UUID, BookingEntity> byId = new ConcurrentHashMap<>();

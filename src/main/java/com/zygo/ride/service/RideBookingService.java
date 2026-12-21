@@ -18,6 +18,7 @@ import com.zygo.wallet.api.WalletFacade;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -31,6 +32,7 @@ import java.time.LocalDate;
 import java.time.LocalTime;
 import java.time.ZoneId;
 import java.util.HexFormat;
+import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
 import java.util.UUID;
@@ -39,6 +41,13 @@ import java.util.concurrent.ThreadLocalRandom;
 @Service
 public class RideBookingService {
     private static final ZoneId IST = ZoneId.of("Asia/Kolkata");
+    private static final String UNLOCK_LUA = """
+            if redis.call('get', KEYS[1]) == ARGV[1] then
+                return redis.call('del', KEYS[1])
+            else
+                return 0
+            end
+            """;
 
     private final RideRepository rideRepo;
     private final BookingRepository bookingRepo;
@@ -179,13 +188,21 @@ public class RideBookingService {
         }
 
         String lockKey = "lock:ride:" + rideId;
-        Boolean acquired = redis.opsForValue().setIfAbsent(lockKey, guestId.toString(), Duration.ofSeconds(10));
+        String lockToken = UUID.randomUUID().toString();
+        Boolean acquired = redis.opsForValue().setIfAbsent(lockKey, lockToken, Duration.ofSeconds(10));
         if (Boolean.FALSE.equals(acquired)) {
             throw new BusinessException("RIDE_LOCKED", "Concurrent booking in progress", HttpStatus.CONFLICT);
         }
         try {
             RideEntity ride = rideRepo.findById(rideId)
                     .orElseThrow(() -> new ResourceNotFoundException("Ride not found"));
+            if (ride.getHostId().equals(guestId)) {
+                throw new BusinessException(
+                        "SELF_BOOKING_NOT_ALLOWED",
+                        "Host cannot book their own ride",
+                        HttpStatus.BAD_REQUEST
+                );
+            }
             if (ride.getAvailableSeats() < seats) {
                 throw new BusinessException("SEATS_FULL", "No seats left on this ride", HttpStatus.CONFLICT);
             }
@@ -214,7 +231,11 @@ public class RideBookingService {
             events.publishEvent(new BookingConfirmedEvent(saved.getId(), rideId, guestId, ride.getHostId(), farePaise));
             return saved;
         } finally {
-            redis.delete(lockKey);
+            redis.execute(
+                    new DefaultRedisScript<>(UNLOCK_LUA, Long.class),
+                    List.of(lockKey),
+                    lockToken
+            );
         }
     }
 

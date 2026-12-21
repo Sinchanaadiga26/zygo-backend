@@ -10,4 +10,5 @@ import java.util.UUID;
 public interface BookingRepository extends JpaRepository<BookingEntity, UUID> {
     Optional<BookingEntity> findByIdempotencyKey(String idempotencyKey);
     List<BookingEntity> findByRideId(UUID rideId);
+    List<BookingEntity> findByGuestIdOrderByCreatedAtDesc(UUID guestId);
 }

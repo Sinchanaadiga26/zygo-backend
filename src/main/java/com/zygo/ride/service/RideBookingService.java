@@ -22,11 +22,17 @@ import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalTime;
 import java.time.ZoneId;
+import java.util.HexFormat;
+import java.util.Locale;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.ThreadLocalRandom;
 
@@ -120,7 +126,7 @@ public class RideBookingService {
                 : GeoMath.haversineKm(originLat, originLng, destLat, destLng);
         long cap = capForMode(mode);
         UUID id = UUID.randomUUID();
-        String wkt = String.format("LINESTRING(%f %f, %f %f)", originLng, originLat, destLng, destLat);
+        String wkt = String.format(Locale.ROOT, "LINESTRING(%f %f, %f %f)", originLng, originLat, destLng, destLat);
 
         rideRepo.insertWithGeography(
                 id, hostId, vehicleId, departureAt, effectiveKm, cap,
@@ -149,45 +155,67 @@ public class RideBookingService {
             UUID rideId, UUID guestId, String idempotencyKey,
             double pickupLat, double pickupLng, double dropLat, double dropLng, int seats
     ) {
-        return bookingRepo.findByIdempotencyKey(idempotencyKey).orElseGet(() -> {
-            String lockKey = "lock:ride:" + rideId;
-            Boolean acquired = redis.opsForValue().setIfAbsent(lockKey, guestId.toString(), Duration.ofSeconds(10));
-            if (Boolean.FALSE.equals(acquired)) {
-                throw new BusinessException("RIDE_LOCKED", "Concurrent booking in progress", HttpStatus.CONFLICT);
+        if (idempotencyKey == null || idempotencyKey.isBlank()) {
+            throw new BusinessException("MISSING_HEADER", "Idempotency-Key header is required", HttpStatus.BAD_REQUEST);
+        }
+        if (seats <= 0) {
+            throw new BusinessException("INVALID_SEATS", "Seats must be greater than 0", HttpStatus.BAD_REQUEST);
+        }
+
+        String requestHash = payloadHash(rideId, guestId, pickupLat, pickupLng, dropLat, dropLng, seats);
+
+        Optional<BookingEntity> existing = bookingRepo.findByIdempotencyKey(idempotencyKey);
+        if (existing.isPresent()) {
+            BookingEntity saved = existing.get();
+            if (!saved.getGuestId().equals(guestId)
+                    || (saved.getPayloadHash() != null && !saved.getPayloadHash().equals(requestHash))) {
+                throw new BusinessException(
+                        "IDEMPOTENCY_CONFLICT",
+                        "Idempotency-Key already used with a different request payload",
+                        HttpStatus.CONFLICT
+                );
             }
-            try {
-                RideEntity ride = rideRepo.findById(rideId)
-                        .orElseThrow(() -> new ResourceNotFoundException("Ride not found"));
-                if (ride.getAvailableSeats() < seats) {
-                    throw new BusinessException("SEATS_FULL", "No seats left on this ride", HttpStatus.CONFLICT);
-                }
-                long farePaise = Math.round(ride.getDistanceKm() * ride.getFarePerKmPaise() * seats);
+            return saved;
+        }
 
-                BookingEntity booking = new BookingEntity();
-                booking.setId(UUID.randomUUID());
-                booking.setRideId(rideId);
-                booking.setGuestId(guestId);
-                booking.setPickupLat(pickupLat);
-                booking.setPickupLng(pickupLng);
-                booking.setDropLat(dropLat);
-                booking.setDropLng(dropLng);
-                booking.setSeatsBooked(seats);
-                booking.setFarePaise(farePaise);
-                booking.setPickupPin(String.format("%04d", ThreadLocalRandom.current().nextInt(1000, 9999)));
-                booking.setStatus(ride.isAutoAccept() ? "CONFIRMED" : "PENDING");
-                booking.setIdempotencyKey(idempotencyKey);
-
-                walletFacade.holdFare(guestId, farePaise, booking.getId().toString(), "hold:" + idempotencyKey);
-                ride.setAvailableSeats(ride.getAvailableSeats() - seats);
-                rideRepo.save(ride);
-                BookingEntity saved = bookingRepo.save(booking);
-
-                events.publishEvent(new BookingConfirmedEvent(saved.getId(), rideId, guestId, ride.getHostId(), farePaise));
-                return saved;
-            } finally {
-                redis.delete(lockKey);
+        String lockKey = "lock:ride:" + rideId;
+        Boolean acquired = redis.opsForValue().setIfAbsent(lockKey, guestId.toString(), Duration.ofSeconds(10));
+        if (Boolean.FALSE.equals(acquired)) {
+            throw new BusinessException("RIDE_LOCKED", "Concurrent booking in progress", HttpStatus.CONFLICT);
+        }
+        try {
+            RideEntity ride = rideRepo.findById(rideId)
+                    .orElseThrow(() -> new ResourceNotFoundException("Ride not found"));
+            if (ride.getAvailableSeats() < seats) {
+                throw new BusinessException("SEATS_FULL", "No seats left on this ride", HttpStatus.CONFLICT);
             }
-        });
+            long farePaise = Math.round(ride.getDistanceKm() * ride.getFarePerKmPaise() * seats);
+
+            BookingEntity booking = new BookingEntity();
+            booking.setId(UUID.randomUUID());
+            booking.setRideId(rideId);
+            booking.setGuestId(guestId);
+            booking.setPickupLat(pickupLat);
+            booking.setPickupLng(pickupLng);
+            booking.setDropLat(dropLat);
+            booking.setDropLng(dropLng);
+            booking.setSeatsBooked(seats);
+            booking.setFarePaise(farePaise);
+            booking.setPickupPin(String.format("%04d", ThreadLocalRandom.current().nextInt(1000, 9999)));
+            booking.setStatus(ride.isAutoAccept() ? "CONFIRMED" : "PENDING");
+            booking.setIdempotencyKey(idempotencyKey);
+            booking.setPayloadHash(requestHash);
+
+            walletFacade.holdFare(guestId, farePaise, booking.getId().toString(), "hold:" + idempotencyKey);
+            ride.setAvailableSeats(ride.getAvailableSeats() - seats);
+            rideRepo.save(ride);
+            BookingEntity saved = bookingRepo.save(booking);
+
+            events.publishEvent(new BookingConfirmedEvent(saved.getId(), rideId, guestId, ride.getHostId(), farePaise));
+            return saved;
+        } finally {
+            redis.delete(lockKey);
+        }
     }
 
     @Transactional
@@ -198,6 +226,9 @@ public class RideBookingService {
                 .orElseThrow(() -> new ResourceNotFoundException("Ride not found"));
         if (!r.getHostId().equals(hostId)) {
             throw new BusinessException("FORBIDDEN", "Only the host can approve/reject bookings", HttpStatus.FORBIDDEN);
+        }
+        if (!"PENDING".equals(b.getStatus())) {
+            throw new BusinessException("INVALID_STATE", "Only PENDING bookings can be approved or rejected", HttpStatus.CONFLICT);
         }
         if (approve) {
             b.setStatus("CONFIRMED");
@@ -219,6 +250,9 @@ public class RideBookingService {
         if (!r.getHostId().equals(hostId)) {
             throw new BusinessException("FORBIDDEN", "Only the host can verify boarding", HttpStatus.FORBIDDEN);
         }
+        if (!"CONFIRMED".equals(b.getStatus())) {
+            throw new BusinessException("INVALID_STATE", "Only CONFIRMED bookings can board", HttpStatus.CONFLICT);
+        }
         if (!b.getPickupPin().equals(pin)) {
             throw new BusinessException("INVALID_PIN", "4-digit Pickup PIN mismatch", HttpStatus.BAD_REQUEST);
         }
@@ -232,6 +266,9 @@ public class RideBookingService {
                 .orElseThrow(() -> new ResourceNotFoundException("Booking not found"));
         if (!b.getGuestId().equals(guestId)) {
             throw new BusinessException("FORBIDDEN", "Only the guest can cancel this booking", HttpStatus.FORBIDDEN);
+        }
+        if ("CANCELLED".equals(b.getStatus()) || "COMPLETED".equals(b.getStatus())) {
+            throw new BusinessException("INVALID_STATE", "Booking cannot be cancelled in status " + b.getStatus(), HttpStatus.CONFLICT);
         }
         RideEntity r = rideRepo.findById(b.getRideId())
                 .orElseThrow(() -> new ResourceNotFoundException("Ride not found"));
@@ -276,6 +313,24 @@ public class RideBookingService {
             }
         }
         events.publishEvent(new RideCompletedEvent(rideId, ride.getHostId()));
+    }
+
+    private String payloadHash(
+            UUID rideId, UUID guestId,
+            double pickupLat, double pickupLng, double dropLat, double dropLng, int seats
+    ) {
+        String canonical = String.format(
+                Locale.ROOT,
+                "%s|%s|%.6f|%.6f|%.6f|%.6f|%d",
+                rideId, guestId, pickupLat, pickupLng, dropLat, dropLng, seats
+        );
+        try {
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            byte[] hash = digest.digest(canonical.getBytes(StandardCharsets.UTF_8));
+            return HexFormat.of().formatHex(hash);
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 unavailable", e);
+        }
     }
 
     private long capForMode(String mode) {

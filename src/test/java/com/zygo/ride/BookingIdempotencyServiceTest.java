@@ -1,4 +1,4 @@
-package com.zygo.ride;
+﻿package com.zygo.ride;
 
 import com.zygo.ride.domain.BookingEntity;
 import com.zygo.ride.domain.RideEntity;
@@ -69,7 +69,7 @@ class BookingIdempotencyServiceTest {
         lenient().when(ride.getHostId()).thenReturn(hostId);
         lenient().when(ride.getDepartureAt()).thenReturn(Instant.now().plus(Duration.ofHours(2)));
         lenient().when(ride.getDistanceKm()).thenReturn(10.0);
-        lenient().when(ride.getFarePerKmPaise()).thenReturn(400L);
+        lenient().when(ride.getFarePerKmPaise()).thenReturn(Integer.valueOf(400));
         lenient().when(ride.getAvailableSeats()).thenAnswer(inv -> availableSeats.get());
         lenient().doAnswer(inv -> {
             availableSeats.set(inv.getArgument(0));
@@ -80,7 +80,7 @@ class BookingIdempotencyServiceTest {
         lenient().doAnswer(inv -> {
             status.set(inv.getArgument(0));
             return null;
-        }).when(ride).setStatus(any());
+        }).when(ride).setStatus((RideEntity.RideStatus) any());
 
         ConcurrentHashMap<String, BookingEntity> byKey = new ConcurrentHashMap<>();
         ConcurrentHashMap<UUID, BookingEntity> byId = new ConcurrentHashMap<>();

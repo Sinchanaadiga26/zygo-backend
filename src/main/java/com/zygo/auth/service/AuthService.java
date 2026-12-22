@@ -8,8 +8,8 @@ import com.zygo.shared.security.JwtService;
 import com.zygo.user.api.UserFacade;
 import com.zygo.user.api.UserSummaryDto;
 import org.springframework.beans.factory.annotation.Value;
-import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.http.HttpStatus;
+import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -18,15 +18,16 @@ import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.time.Duration;
 import java.time.Instant;
-import java.util.HexFormat;
 import java.util.Map;
 import java.util.UUID;
 
 @Service
 public class AuthService {
+
     private static final Duration OTP_TTL = Duration.ofMinutes(5);
     private static final Duration RESEND_COOLDOWN = Duration.ofSeconds(60);
     private static final int MAX_OTP_ATTEMPTS = 5;
+    private static final SecureRandom SECURE_RANDOM = new SecureRandom();
 
     private final StringRedisTemplate redis;
     private final Msg91OtpClient otpClient;
@@ -34,7 +35,6 @@ public class AuthService {
     private final RefreshTokenRepository refreshRepo;
     private final UserFacade userFacade;
     private final long refreshTtlDays;
-    private final SecureRandom secureRandom = new SecureRandom();
 
     public AuthService(
             StringRedisTemplate redis,
@@ -42,7 +42,7 @@ public class AuthService {
             JwtService jwtService,
             RefreshTokenRepository refreshRepo,
             UserFacade userFacade,
-            @Value("${zygo.jwt.refresh-ttl-days:30}") long refreshTtlDays
+            @Value("${zygo.security.refresh-token-days:30}") long refreshTtlDays
     ) {
         this.redis = redis;
         this.otpClient = otpClient;
@@ -60,15 +60,19 @@ public class AuthService {
         String normalizedPhone = normalizePhone(phoneE164);
         String cooldownKey = "otp:cooldown:" + normalizedPhone;
         if (Boolean.TRUE.equals(redis.hasKey(cooldownKey))) {
-            throw new BusinessException("OTP_COOLDOWN", "Please wait before requesting another OTP", HttpStatus.TOO_MANY_REQUESTS);
+            throw new BusinessException(
+                    "OTP_COOLDOWN",
+                    "Please wait before requesting another OTP",
+                    HttpStatus.TOO_MANY_REQUESTS
+            );
         }
 
-        String otp = String.format("%06d", secureRandom.nextInt(1_000_000));
+        String otp = String.format("%06d", SECURE_RANDOM.nextInt(1_000_000));
         String otpKey = "otp:code:" + normalizedPhone;
         String attemptsKey = "otp:attempts:" + normalizedPhone;
 
         redis.opsForValue().set(otpKey, sha256(otp), OTP_TTL);
-        redis.opsForValue().set(attemptsKey, "0", OTP_TTL);
+        redis.delete(attemptsKey);
         redis.opsForValue().set(cooldownKey, "1", RESEND_COOLDOWN);
 
         otpClient.sendOtp(normalizedPhone, otp);
@@ -81,86 +85,111 @@ public class AuthService {
         String attemptsKey = "otp:attempts:" + normalizedPhone;
 
         String expectedHash = redis.opsForValue().get(otpKey);
-        if (expectedHash == null) {
-            throw new BusinessException("OTP_EXPIRED", "OTP is invalid or expired", HttpStatus.UNAUTHORIZED);
+        if (expectedHash == null || otp == null || otp.isBlank()) {
+            throw new BusinessException("INVALID_OTP", "Invalid OTP code", HttpStatus.UNAUTHORIZED);
         }
 
-        String attemptsRaw = redis.opsForValue().get(attemptsKey);
-        int attempts = attemptsRaw == null ? 0 : Integer.parseInt(attemptsRaw);
-        if (attempts >= MAX_OTP_ATTEMPTS) {
-            redis.delete(otpKey);
-            throw new BusinessException("OTP_LOCKED", "Too many invalid OTP attempts", HttpStatus.TOO_MANY_REQUESTS);
-        }
-
+        String actualHash = sha256(otp.trim());
         if (!MessageDigest.isEqual(
                 expectedHash.getBytes(StandardCharsets.UTF_8),
-                sha256(otp).getBytes(StandardCharsets.UTF_8)
+                actualHash.getBytes(StandardCharsets.UTF_8)
         )) {
-            redis.opsForValue().increment(attemptsKey);
+            Long attempts = redis.opsForValue().increment(attemptsKey);
+            if (attempts != null && attempts == 1L) {
+                redis.expire(attemptsKey, OTP_TTL);
+            }
+            if (attempts != null && attempts >= MAX_OTP_ATTEMPTS) {
+                redis.delete(otpKey);
+                redis.delete(attemptsKey);
+            }
             throw new BusinessException("INVALID_OTP", "Invalid OTP code", HttpStatus.UNAUTHORIZED);
         }
 
         redis.delete(otpKey);
         redis.delete(attemptsKey);
         redis.delete("otp:cooldown:" + normalizedPhone);
-
-        UUID userId = userFacade.findOrCreateUserByPhone(normalizedPhone);
-        UserSummaryDto user = userFacade.getUserSummary(userId);
-        return issueTokens(user.id(), resolveRole(user));
+UUID userId = userFacade.findOrCreateUserByPhone(normalizedPhone);
+UserSummaryDto user = userFacade.getUserSummary(userId);
+return issueTokens(user.id(), normalizedPhone, resolveRole(user));
+       
     }
 
     @Transactional
     public Map<String, Object> refresh(String refreshToken) {
-        String hash = sha256(refreshToken);
-        RefreshTokenEntity entity = refreshRepo.findByTokenHash(hash)
-                .filter(rt -> !rt.isRevoked())
-                .orElseThrow(() -> new BusinessException("INVALID_REFRESH", "Refresh token revoked or invalid", HttpStatus.UNAUTHORIZED));
-
-        if (entity.getExpiresAt().isBefore(Instant.now())) {
-            throw new BusinessException("REFRESH_EXPIRED", "Refresh token expired", HttpStatus.UNAUTHORIZED);
+        if (refreshToken == null || refreshToken.isBlank()) {
+            throw new BusinessException("INVALID_REFRESH_TOKEN", "Refresh token is required", HttpStatus.UNAUTHORIZED);
         }
 
-        entity.setRevoked(true);
-        refreshRepo.save(entity);
+        String hash = sha256(refreshToken.trim());
+        RefreshTokenEntity existing = refreshRepo.findByTokenHash(hash)
+                .filter(rt -> !rt.isRevoked())
+                .filter(rt -> rt.getExpiresAt().isAfter(Instant.now()))
+                .orElseThrow(() -> new BusinessException(
+                        "INVALID_REFRESH_TOKEN",
+                        "Refresh token is invalid or expired",
+                        HttpStatus.UNAUTHORIZED
+                ));
 
-        UserSummaryDto user = userFacade.getUserSummary(entity.getUserId());
-        return issueTokens(user.id(), resolveRole(user));
-    }
+        existing.setRevoked(true);
+        refreshRepo.save(existing);
+UUID userId = existing.getUserId();
+UserSummaryDto user = userFacade.getUserSummary(userId);
+String phone = userFacade.getPhoneByUserId(userId);
+return issueTokens(userId, phone, resolveRole(user));
+         }
 
     @Transactional
     public void logout(String refreshToken) {
-        String hash = sha256(refreshToken);
+        if (refreshToken == null || refreshToken.isBlank()) {
+            return;
+        }
+        String hash = sha256(refreshToken.trim());
         refreshRepo.findByTokenHash(hash)
                 .filter(rt -> !rt.isRevoked())
-                .ifPresent(entity -> {
-                    entity.setRevoked(true);
-                    refreshRepo.save(entity);
+                .ifPresent(rt -> {
+                    rt.setRevoked(true);
+                    refreshRepo.save(rt);
                 });
     }
 
-    private String resolveRole(UserSummaryDto user) {
-        return "USER";
-    }
+    private Map<String, Object> issueTokens(UUID userId, String phone, String role) {
+        String accessToken = jwtService.generateAccessToken(userId, phone, role);
 
-    private Map<String, Object> issueTokens(UUID userId, String role) {
-        String accessToken = jwtService.generateAccessToken(userId, role);
         String rawRefresh = UUID.randomUUID() + "." + UUID.randomUUID();
+        Instant now = Instant.now();
 
         RefreshTokenEntity rt = new RefreshTokenEntity();
         rt.setId(UUID.randomUUID());
         rt.setUserId(userId);
         rt.setTokenHash(sha256(rawRefresh));
-        rt.setExpiresAt(Instant.now().plus(Duration.ofDays(refreshTtlDays)));
         rt.setRevoked(false);
+        rt.setCreatedAt(now);
+        rt.setExpiresAt(now.plus(Duration.ofDays(refreshTtlDays)));
         refreshRepo.save(rt);
 
         return Map.of(
+                "tokenType", "Bearer",
                 "accessToken", accessToken,
                 "refreshToken", rawRefresh,
-                "tokenType", "Bearer",
-                "userId", userId,
-                "role", role
+                "role", role,
+                "userId", userId
         );
+    }
+
+    private String resolveRole(UserSummaryDto user) {
+        if (user == null) {
+            return "USER";
+        }
+        try {
+            var roleMethod = user.getClass().getMethod("role");
+            Object val = roleMethod.invoke(user);
+            if (val != null && !val.toString().isBlank()) {
+                return val.toString();
+            }
+        } catch (ReflectiveOperationException ignored) {
+            // Fall back to default role when DTO has no role accessor
+        }
+        return "USER";
     }
 
     private String normalizePhone(String phone) {
@@ -173,10 +202,14 @@ public class AuthService {
     private String sha256(String value) {
         try {
             MessageDigest digest = MessageDigest.getInstance("SHA-256");
-            byte[] hashed = digest.digest(value.getBytes(StandardCharsets.UTF_8));
-            return HexFormat.of().formatHex(hashed);
+            byte[] bytes = digest.digest(value.getBytes(StandardCharsets.UTF_8));
+            StringBuilder sb = new StringBuilder(bytes.length * 2);
+            for (byte b : bytes) {
+                sb.append(String.format("%02x", b));
+            }
+            return sb.toString();
         } catch (Exception e) {
-            throw new IllegalStateException("SHA-256 unavailable", e);
+            throw new IllegalStateException("Failed to hash value", e);
         }
     }
 }

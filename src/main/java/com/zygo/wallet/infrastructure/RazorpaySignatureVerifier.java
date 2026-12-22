@@ -11,23 +11,41 @@ import java.util.HexFormat;
 
 @Component
 public class RazorpaySignatureVerifier {
-    private final String webhookSecret;
 
-    public RazorpaySignatureVerifier(@Value("${zygo.payment.razorpay-webhook-secret}") String webhookSecret) {
-        this.webhookSecret = webhookSecret;
+    private final byte[] secretBytes;
+
+    public RazorpaySignatureVerifier(
+            @Value("${zygo.payment.razorpay-webhook-secret:}") String webhookSecret
+    ) {
+        this.secretBytes = webhookSecret == null
+                ? new byte[0]
+                : webhookSecret.trim().getBytes(StandardCharsets.UTF_8);
     }
 
-    public boolean verify(String payload, String expectedSignature) {
-        if (expectedSignature == null || expectedSignature.isBlank()) return false;
+    public boolean isConfigured() {
+        return secretBytes.length > 0;
+    }
+
+    public boolean verify(String payload, String signatureHeader) {
+        if (payload == null) {
+            return false;
+        }
+        return isValid(payload.getBytes(StandardCharsets.UTF_8), signatureHeader);
+    }
+
+    public boolean isValid(byte[] rawPayload, String signatureHeader) {
+        if (rawPayload == null || secretBytes.length == 0 || signatureHeader == null || signatureHeader.isBlank()) {
+            return false;
+        }
         try {
             Mac mac = Mac.getInstance("HmacSHA256");
-            mac.init(new SecretKeySpec(webhookSecret.getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
-            String actual = HexFormat.of().formatHex(mac.doFinal(payload.getBytes(StandardCharsets.UTF_8)));
+            mac.init(new SecretKeySpec(secretBytes, "HmacSHA256"));
+            String expectedHex = HexFormat.of().formatHex(mac.doFinal(rawPayload));
             return MessageDigest.isEqual(
-                    actual.getBytes(StandardCharsets.UTF_8),
-                    expectedSignature.getBytes(StandardCharsets.UTF_8)
+                    expectedHex.getBytes(StandardCharsets.US_ASCII),
+                    signatureHeader.trim().toLowerCase().getBytes(StandardCharsets.US_ASCII)
             );
-        } catch (Exception e) {
+        } catch (Exception ex) {
             return false;
         }
     }

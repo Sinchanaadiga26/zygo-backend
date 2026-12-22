@@ -12,6 +12,14 @@ import java.util.UUID;
 @Getter
 @Setter
 public class UserEntity {
+    /*
+     * The UUID is the canonical application identity. The JWT subject stores
+     * this UUID, and refresh-token rows, bookings and wallet accounts refer to
+     * the same value.
+     *
+     * Phone is unique because OTP login identifies one account by phone.
+     * Other profile fields do not determine authentication identity.
+     */
     @Id
     private UUID id;
     @Column(nullable = false, unique = true)

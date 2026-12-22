@@ -22,6 +22,15 @@ public class UserService implements UserFacade {
     @Override
     @Transactional
     public UUID findOrCreateUserByPhone(String phone) {
+        /*
+         * This is the identity creation step after successful OTP verification.
+         * Existing users are found by their unique phone. A new user receives a
+         * random UUID and the verified phone. Controllers then authorize actions
+         * using this UUID rather than trusting a phone in a request body.
+         *
+         * The phone is unique in PostgreSQL, so concurrent authentication may
+         * still rely on the database unique constraint for consistency.
+         */
         return userRepo.findByPhone(phone)
                 .map(UserEntity::getId)
                 .orElseGet(() -> {

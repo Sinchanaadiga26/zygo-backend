@@ -40,6 +40,9 @@ zygo:
     min-payout-paise: 10000
     
   security:
+    # JWT signing secret. The application reads this value through Spring's
+    # ${JWT_SECRET:...} syntax. In production, JWT_SECRET must come from the
+    # deployment environment and must not use this development fallback.
     jwt-secret: ${JWT_SECRET:zygo-dev-secret-key-must-be-at-least-32-bytes-long-123456}
     access-token-minutes: 15
     refresh-token-days: 30

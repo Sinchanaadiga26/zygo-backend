@@ -6,6 +6,7 @@ import org.springframework.stereotype.Repository;
 
 import java.sql.Timestamp;
 import java.time.Instant;
+import java.time.OffsetDateTime;
 import java.util.List;
 import java.util.UUID;
 
@@ -72,14 +73,34 @@ public class CorridorMatchingRepository {
 
         return rows.stream()
                 .map(r -> new RideMatchRow(
-                        (UUID) r[0],
-                        (UUID) r[1],
-                        ((Timestamp) r[2]).toInstant(),
+                        toUuid(r[0]),
+                        toUuid(r[1]),
+                        toInstant(r[2]),
                         ((Number) r[3]).intValue(),
                         ((Number) r[4]).longValue(),
                         ((Number) r[5]).doubleValue(),
                         ((Number) r[6]).doubleValue()
                 ))
                 .toList();
+    }
+
+    private UUID toUuid(Object value) {
+        if (value instanceof UUID uuid) {
+            return uuid;
+        }
+        return UUID.fromString(value.toString());
+    }
+
+    private Instant toInstant(Object value) {
+        if (value instanceof Instant instant) {
+            return instant;
+        }
+        if (value instanceof Timestamp ts) {
+            return ts.toInstant();
+        }
+        if (value instanceof OffsetDateTime odt) {
+            return odt.toInstant();
+        }
+        return Instant.parse(value.toString());
     }
 }

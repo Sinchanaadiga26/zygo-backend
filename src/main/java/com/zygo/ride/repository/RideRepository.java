@@ -15,6 +15,24 @@ public interface RideRepository extends JpaRepository<RideEntity, UUID> {
 
     long countByHostIdAndCreatedAtBetween(UUID hostId, Instant start, Instant end);
 
+    @Modifying(clearAutomatically = true, flushAutomatically = true)
+    @Query(value = """
+        UPDATE rides
+        SET available_seats = available_seats - :seats
+        WHERE id = :rideId
+          AND status = 'SCHEDULED'
+          AND available_seats >= :seats
+        """, nativeQuery = true)
+    int decrementAvailableSeats(@Param("rideId") UUID rideId, @Param("seats") int seats);
+
+    @Modifying(clearAutomatically = true, flushAutomatically = true)
+    @Query(value = """
+        UPDATE rides
+        SET available_seats = LEAST(total_seats, available_seats + :seats)
+        WHERE id = :rideId
+        """, nativeQuery = true)
+    int incrementAvailableSeats(@Param("rideId") UUID rideId, @Param("seats") int seats);
+
     @Modifying
     @Query(value = """
         INSERT INTO rides (id, host_id, vehicle_id, departure_at, distance_km, fare_per_km_paise,

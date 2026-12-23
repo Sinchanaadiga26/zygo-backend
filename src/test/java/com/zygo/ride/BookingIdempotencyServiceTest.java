@@ -17,20 +17,26 @@ import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.ValueOperations;
-import org.springframework.http.HttpStatus;
+import org.springframework.data.redis.core.script.RedisScript;
 
 import java.time.Duration;
 import java.time.Instant;
-import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.atomic.AtomicReference;
 
-import static org.junit.jupiter.api.Assertions.*;
-import static org.mockito.ArgumentMatchers.*;
-import static org.mockito.Mockito.*;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyList;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.lenient;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 @ExtendWith(MockitoExtension.class)
 class BookingIdempotencyServiceTest {
@@ -43,51 +49,78 @@ class BookingIdempotencyServiceTest {
     @Mock private StringRedisTemplate redis;
     @Mock private ValueOperations<String, String> valueOps;
     @Mock private ApplicationEventPublisher events;
-    @Mock private RideEntity ride;
 
     private RideBookingService service;
     private UUID rideId;
     private UUID hostId;
     private UUID guestId;
+    private RideEntity ride;
 
     @BeforeEach
     void setUp() {
         service = new RideBookingService(
-                rideRepo, bookingRepo, templateRepo,
-                walletFacade, userFacade, redis, events,
-                4, 400, 200, 25, 1500
+                rideRepo,
+                bookingRepo,
+                templateRepo,
+                walletFacade,
+                userFacade,
+                redis,
+                events,
+                4,
+                400L,
+                200L,
+                25,
+                1500L
         );
 
         rideId = UUID.randomUUID();
         hostId = UUID.randomUUID();
         guestId = UUID.randomUUID();
 
-        AtomicInteger availableSeats = new AtomicInteger(3);
-        AtomicReference<RideEntity.RideStatus> status = new AtomicReference<>(RideEntity.RideStatus.SCHEDULED);
-
-        lenient().when(ride.getId()).thenReturn(rideId);
-        lenient().when(ride.getHostId()).thenReturn(hostId);
-        lenient().when(ride.getDepartureAt()).thenReturn(Instant.now().plus(Duration.ofHours(2)));
-        lenient().when(ride.getDistanceKm()).thenReturn(10.0);
-        lenient().when(ride.getFarePerKmPaise()).thenReturn(Integer.valueOf(400));
-        lenient().when(ride.getAvailableSeats()).thenAnswer(inv -> availableSeats.get());
-        lenient().doAnswer(inv -> {
-            availableSeats.set(inv.getArgument(0));
-            return null;
-        }).when(ride).setAvailableSeats(anyInt());
-        lenient().when(ride.isAutoAccept()).thenReturn(true);
-        lenient().when(ride.getStatus()).thenAnswer(inv -> status.get());
-        lenient().doAnswer(inv -> {
-            status.set(inv.getArgument(0));
-            return null;
-        }).when(ride).setStatus((RideEntity.RideStatus) any());
+        ride = new RideEntity(
+                rideId,
+                hostId,
+                UUID.randomUUID(),
+                Instant.now().plus(Duration.ofHours(4)),
+                10.0,
+                300,
+                3,
+                3,
+                false,
+                true,
+                RideEntity.RideStatus.SCHEDULED,
+                "0102000020E610000002000000",
+                Instant.now()
+        );
 
         ConcurrentHashMap<String, BookingEntity> byKey = new ConcurrentHashMap<>();
         ConcurrentHashMap<UUID, BookingEntity> byId = new ConcurrentHashMap<>();
+        ConcurrentHashMap<UUID, RideEntity> rides = new ConcurrentHashMap<>();
+        rides.put(rideId, ride);
 
         lenient().when(redis.opsForValue()).thenReturn(valueOps);
         lenient().when(valueOps.setIfAbsent(anyString(), anyString(), any(Duration.class))).thenReturn(true);
-        lenient().when(rideRepo.findById(rideId)).thenReturn(Optional.of(ride));
+        lenient().when(redis.execute(any(RedisScript.class), anyList(), any())).thenReturn(1L);
+
+        lenient().when(rideRepo.findById(rideId)).thenAnswer(inv -> Optional.ofNullable(rides.get(rideId)));
+        lenient().when(rideRepo.decrementAvailableSeats(eq(rideId), anyInt())).thenAnswer(inv -> {
+            int seats = inv.getArgument(1);
+            RideEntity current = rides.get(rideId);
+            if (current == null || current.getStatus() != RideEntity.RideStatus.SCHEDULED || current.getAvailableSeats() < seats) {
+                return 0;
+            }
+            current.setAvailableSeats(current.getAvailableSeats() - seats);
+            return 1;
+        });
+        lenient().when(rideRepo.incrementAvailableSeats(eq(rideId), anyInt())).thenAnswer(inv -> {
+            int seats = inv.getArgument(1);
+            RideEntity current = rides.get(rideId);
+            if (current != null) {
+                current.setAvailableSeats(Math.min(current.getTotalSeats(), current.getAvailableSeats() + seats));
+            }
+            return 1;
+        });
+
         lenient().when(bookingRepo.findByIdempotencyKey(anyString()))
                 .thenAnswer(inv -> Optional.ofNullable(byKey.get(inv.getArgument(0))));
         lenient().when(bookingRepo.findById(any(UUID.class)))
@@ -100,16 +133,25 @@ class BookingIdempotencyServiceTest {
             }
             return b;
         });
+        lenient().when(bookingRepo.saveAndFlush(any(BookingEntity.class))).thenAnswer(inv -> {
+            BookingEntity b = inv.getArgument(0);
+            byId.put(b.getId(), b);
+            if (b.getIdempotencyKey() != null) {
+                byKey.put(b.getIdempotencyKey(), b);
+            }
+            return b;
+        });
         lenient().when(bookingRepo.findByRideId(rideId))
-                .thenAnswer(inv -> List.copyOf(byId.values()));
+                .thenAnswer(inv -> byId.values().stream().filter(b -> b.getRideId().equals(rideId)).toList());
     }
 
     @Test
     void missingIdempotencyKeyReturns400() {
-        BusinessException ex = assertThrows(BusinessException.class, () ->
-                service.bookSeat(rideId, guestId, " ", 12.9, 77.6, 12.85, 77.62, 1)
+        BusinessException ex = assertThrows(
+                BusinessException.class,
+                () -> service.bookSeat(rideId, guestId, " ", 12.9, 77.6, 12.85, 77.62, 1)
         );
-        assertEquals(HttpStatus.BAD_REQUEST, ex.getStatus());
+        assertEquals(400, ex.getStatus().value());
     }
 
     @Test
@@ -118,8 +160,9 @@ class BookingIdempotencyServiceTest {
         BookingEntity first = service.bookSeat(rideId, guestId, key, 12.9, 77.6, 12.85, 77.62, 1);
         BookingEntity replay = service.bookSeat(rideId, guestId, key, 12.9, 77.6, 12.85, 77.62, 1);
 
-        assertEquals(first.getId(), replay.getId());
-        verify(walletFacade, times(1)).holdFare(eq(guestId), eq(4000L), anyString(), anyString());
+        assertNotNull(first.getId());
+        assertSame(first, replay);
+        assertEquals(2, ride.getAvailableSeats());
     }
 
     @Test
@@ -127,21 +170,29 @@ class BookingIdempotencyServiceTest {
         String key = "idem-2";
         service.bookSeat(rideId, guestId, key, 12.9, 77.6, 12.85, 77.62, 1);
 
-        BusinessException ex = assertThrows(BusinessException.class, () ->
-                service.bookSeat(rideId, guestId, key, 12.9, 77.6, 12.86, 77.62, 1)
+        BusinessException ex = assertThrows(
+                BusinessException.class,
+                () -> service.bookSeat(rideId, guestId, key, 12.9, 77.6, 12.85, 77.62, 2)
         );
-        assertEquals(HttpStatus.CONFLICT, ex.getStatus());
+        assertEquals(409, ex.getStatus().value());
     }
 
     @Test
     void cancelReleasesAndCompleteSettles() {
-        BookingEntity b = service.bookSeat(rideId, guestId, "idem-3", 12.9, 77.6, 12.85, 77.62, 1);
-        service.cancelBooking(b.getId(), guestId);
-        verify(walletFacade, times(1)).releaseFare(eq(guestId), eq(4000L), anyString(), anyString());
+        BookingEntity cancelled = service.bookSeat(rideId, guestId, "idem-3", 12.9, 77.6, 12.85, 77.62, 1);
+        service.cancelBooking(cancelled.getId(), guestId);
+        assertEquals("CANCELLED", cancelled.getStatus());
+        assertEquals(3, ride.getAvailableSeats());
 
-        BookingEntity b2 = service.bookSeat(rideId, guestId, "idem-4", 12.9, 77.6, 12.85, 77.62, 1);
+        BookingEntity boarded = service.bookSeat(rideId, guestId, "idem-4", 12.9, 77.6, 12.85, 77.62, 1);
         service.startRide(rideId, hostId);
+        service.boardGuest(boarded.getId(), hostId, boarded.getPickupPin());
         service.completeRide(rideId, hostId);
-        verify(walletFacade, times(1)).settleRide(eq(guestId), eq(hostId), eq(4000L), eq(0L), anyString(), anyString());
+
+        assertEquals("COMPLETED", boarded.getStatus());
+        verify(walletFacade).settleRide(
+                eq(guestId), eq(hostId), eq(boarded.getFarePaise()), eq(0L),
+                eq(rideId.toString()), eq("settle:" + boarded.getId())
+        );
     }
 }

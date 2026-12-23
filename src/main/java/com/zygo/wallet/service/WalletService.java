@@ -35,19 +35,10 @@ public class WalletService implements WalletFacade {
     @Override
     @Transactional
     public void ensureAccount(UUID userId) {
-        if (accountRepo.findById(userId).isPresent()) {
+        if (accountRepo.existsById(userId)) {
             return;
         }
-        WalletAccount acc = new WalletAccount();
-        acc.setUserId(userId);
-        acc.setAvailablePaise(0);
-        acc.setHeldPaise(0);
-        acc.setUpdatedAt(Instant.now());
-        try {
-            accountRepo.saveAndFlush(acc);
-        } catch (DataIntegrityViolationException ignored) {
-            // Concurrent account creation already inserted the row.
-        }
+        accountRepo.insertIfAbsent(userId, Instant.now());
     }
 
     @Override
@@ -58,6 +49,8 @@ public class WalletService implements WalletFacade {
 
         ensureAccount(userId);
         WalletAccount acc = lockAccount(userId);
+        if (ledgerRepo.existsByIdempotencyKey(idempotencyKey)) return;
+
         acc.setAvailablePaise(acc.getAvailablePaise() + amountPaise);
         acc.setUpdatedAt(Instant.now());
         accountRepo.save(acc);
@@ -73,6 +66,8 @@ public class WalletService implements WalletFacade {
 
         ensureAccount(guestId);
         WalletAccount acc = lockAccount(guestId);
+        if (ledgerRepo.existsByIdempotencyKey(idempotencyKey)) return;
+
         if (acc.getAvailablePaise() < amountPaise) {
             throw new BusinessException("INSUFFICIENT_WALLET", "Insufficient wallet balance to hold fare", HttpStatus.PAYMENT_REQUIRED);
         }
@@ -92,6 +87,8 @@ public class WalletService implements WalletFacade {
 
         ensureAccount(guestId);
         WalletAccount acc = lockAccount(guestId);
+        if (ledgerRepo.existsByIdempotencyKey(idempotencyKey)) return;
+
         long release = Math.min(acc.getHeldPaise(), amountPaise);
         acc.setHeldPaise(acc.getHeldPaise() - release);
         acc.setAvailablePaise(acc.getAvailablePaise() + release);
@@ -105,7 +102,12 @@ public class WalletService implements WalletFacade {
     @Transactional
     public void settleRide(UUID guestId, UUID hostId, long farePaise, long platformFeePaise, String referenceId, String idempotencyKey) {
         validateKey(idempotencyKey);
-        if (ledgerRepo.existsByIdempotencyKey(idempotencyKey)) return;
+        if (farePaise <= 0 || platformFeePaise < 0 || platformFeePaise > farePaise) {
+            throw new BusinessException("INVALID_SETTLEMENT", "Invalid fare or platform fee amount", HttpStatus.BAD_REQUEST);
+        }
+        String guestKey = idempotencyKey + ":guest";
+        String hostKey = idempotencyKey + ":host";
+        if (ledgerRepo.existsByIdempotencyKey(guestKey) && ledgerRepo.existsByIdempotencyKey(hostKey)) return;
 
         ensureAccount(guestId);
         ensureAccount(hostId);
@@ -113,18 +115,27 @@ public class WalletService implements WalletFacade {
         WalletAccount guest = pair[0];
         WalletAccount host = pair[1];
 
-        long debit = Math.min(guest.getHeldPaise(), farePaise);
-        guest.setHeldPaise(guest.getHeldPaise() - debit);
+        if (ledgerRepo.existsByIdempotencyKey(guestKey) && ledgerRepo.existsByIdempotencyKey(hostKey)) return;
+
+        if (guest.getHeldPaise() < farePaise) {
+            throw new BusinessException(
+                    "HOLD_MISMATCH",
+                    "Held balance (" + guest.getHeldPaise() + ") is less than settlement fare (" + farePaise + ")",
+                    HttpStatus.CONFLICT
+            );
+        }
+
+        guest.setHeldPaise(guest.getHeldPaise() - farePaise);
         guest.setUpdatedAt(Instant.now());
         accountRepo.save(guest);
 
-        long hostCredit = Math.max(0, debit - platformFeePaise);
+        long hostCredit = farePaise - platformFeePaise;
         host.setAvailablePaise(host.getAvailablePaise() + hostCredit);
         host.setUpdatedAt(Instant.now());
         accountRepo.save(host);
 
-        appendLedger(guestId, "SETTLE_DEBIT", debit, platformFeePaise, "RIDE", referenceId, idempotencyKey + ":guest");
-        appendLedger(hostId, "SETTLE_CREDIT", hostCredit, platformFeePaise, "RIDE", referenceId, idempotencyKey + ":host");
+        appendLedgerIdempotent(guestId, "SETTLE_DEBIT", farePaise, platformFeePaise, "RIDE", referenceId, guestKey);
+        appendLedgerIdempotent(hostId, "SETTLE_CREDIT", hostCredit, platformFeePaise, "RIDE", referenceId, hostKey);
     }
 
     @Override
@@ -138,6 +149,8 @@ public class WalletService implements WalletFacade {
 
         ensureAccount(hostId);
         WalletAccount host = lockAccount(hostId);
+        if (ledgerRepo.existsByIdempotencyKey(idempotencyKey)) return;
+
         if (host.getAvailablePaise() < amountPaise) {
             throw new BusinessException("INSUFFICIENT_BALANCE", "Insufficient available balance for payout", HttpStatus.UNPROCESSABLE_ENTITY);
         }
@@ -152,13 +165,19 @@ public class WalletService implements WalletFacade {
     @Transactional
     public void applyPenalty(UUID guestId, UUID hostId, long penaltyPaise, String referenceId, String idempotencyKey) {
         validateKey(idempotencyKey);
-        if (penaltyPaise <= 0 || ledgerRepo.existsByIdempotencyKey(idempotencyKey)) return;
+        if (penaltyPaise <= 0) return;
+
+        String guestKey = idempotencyKey + ":guest";
+        String hostKey = idempotencyKey + ":host";
+        if (ledgerRepo.existsByIdempotencyKey(guestKey) && ledgerRepo.existsByIdempotencyKey(hostKey)) return;
 
         ensureAccount(guestId);
         ensureAccount(hostId);
         WalletAccount[] pair = lockPair(guestId, hostId);
         WalletAccount guest = pair[0];
         WalletAccount host = pair[1];
+
+        if (ledgerRepo.existsByIdempotencyKey(guestKey) && ledgerRepo.existsByIdempotencyKey(hostKey)) return;
 
         long penalty = Math.min(guest.getHeldPaise(), penaltyPaise);
         long refund = Math.max(0, guest.getHeldPaise() - penalty);
@@ -172,11 +191,11 @@ public class WalletService implements WalletFacade {
         host.setUpdatedAt(Instant.now());
         accountRepo.save(host);
 
-        appendLedger(guestId, "PENALTY_DEBIT", penalty, 0, "BOOKING", referenceId, idempotencyKey + ":guest");
+        appendLedgerIdempotent(guestId, "PENALTY_DEBIT", penalty, 0, "BOOKING", referenceId, guestKey);
         if (refund > 0) {
-            appendLedger(guestId, "RELEASE", refund, 0, "BOOKING", referenceId, idempotencyKey + ":refund");
+            appendLedgerIdempotent(guestId, "RELEASE", refund, 0, "BOOKING", referenceId, idempotencyKey + ":refund");
         }
-        appendLedger(hostId, "PENALTY_CREDIT", penalty, 0, "BOOKING", referenceId, idempotencyKey + ":host");
+        appendLedgerIdempotent(hostId, "PENALTY_CREDIT", penalty, 0, "BOOKING", referenceId, hostKey);
     }
 
     public WalletAccount getAccount(UUID userId) {

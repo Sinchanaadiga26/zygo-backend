@@ -17,6 +17,7 @@ import com.zygo.user.api.UserFacade;
 import com.zygo.wallet.api.WalletFacade;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.ApplicationEventPublisher;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.http.HttpStatus;
@@ -175,16 +176,7 @@ public class RideBookingService {
 
         Optional<BookingEntity> existing = bookingRepo.findByIdempotencyKey(idempotencyKey);
         if (existing.isPresent()) {
-            BookingEntity saved = existing.get();
-            if (!saved.getGuestId().equals(guestId)
-                    || (saved.getPayloadHash() != null && !saved.getPayloadHash().equals(requestHash))) {
-                throw new BusinessException(
-                        "IDEMPOTENCY_CONFLICT",
-                        "Idempotency-Key already used with a different request payload",
-                        HttpStatus.CONFLICT
-                );
-            }
-            return saved;
+            return resolveExistingBooking(existing.get(), guestId, requestHash);
         }
 
         String lockKey = "lock:ride:" + rideId;
@@ -193,6 +185,7 @@ public class RideBookingService {
         if (Boolean.FALSE.equals(acquired)) {
             throw new BusinessException("RIDE_LOCKED", "Concurrent booking in progress", HttpStatus.CONFLICT);
         }
+        boolean decremented = false;
         try {
             RideEntity ride = rideRepo.findById(rideId)
                     .orElseThrow(() -> new ResourceNotFoundException("Ride not found"));
@@ -203,9 +196,16 @@ public class RideBookingService {
                         HttpStatus.BAD_REQUEST
                 );
             }
-            if (ride.getAvailableSeats() < seats) {
+            if (ride.getStatus() != RideEntity.RideStatus.SCHEDULED) {
+                throw new BusinessException("INVALID_STATE", "Ride is not open for booking", HttpStatus.CONFLICT);
+            }
+
+            int updated = rideRepo.decrementAvailableSeats(rideId, seats);
+            if (updated == 0) {
                 throw new BusinessException("SEATS_FULL", "No seats left on this ride", HttpStatus.CONFLICT);
             }
+            decremented = true;
+
             long farePaise = Math.round(ride.getDistanceKm() * ride.getFarePerKmPaise() * seats);
 
             BookingEntity booking = new BookingEntity();
@@ -224,12 +224,25 @@ public class RideBookingService {
             booking.setPayloadHash(requestHash);
 
             walletFacade.holdFare(guestId, farePaise, booking.getId().toString(), "hold:" + idempotencyKey);
-            ride.setAvailableSeats(ride.getAvailableSeats() - seats);
-            rideRepo.save(ride);
-            BookingEntity saved = bookingRepo.save(booking);
+
+            BookingEntity saved;
+            try {
+                saved = bookingRepo.saveAndFlush(booking);
+            } catch (DataIntegrityViolationException ex) {
+                rideRepo.incrementAvailableSeats(rideId, seats);
+                decremented = false;
+                BookingEntity raced = bookingRepo.findByIdempotencyKey(idempotencyKey)
+                        .orElseThrow(() -> ex);
+                return resolveExistingBooking(raced, guestId, requestHash);
+            }
 
             events.publishEvent(new BookingConfirmedEvent(saved.getId(), rideId, guestId, ride.getHostId(), farePaise));
             return saved;
+        } catch (RuntimeException ex) {
+            if (decremented) {
+                rideRepo.incrementAvailableSeats(rideId, seats);
+            }
+            throw ex;
         } finally {
             redis.execute(
                     new DefaultRedisScript<>(UNLOCK_LUA, Long.class),
@@ -255,8 +268,7 @@ public class RideBookingService {
             b.setStatus("CONFIRMED");
         } else {
             b.setStatus("CANCELLED");
-            r.setAvailableSeats(r.getAvailableSeats() + b.getSeatsBooked());
-            rideRepo.save(r);
+            rideRepo.incrementAvailableSeats(r.getId(), b.getSeatsBooked());
             walletFacade.releaseFare(b.getGuestId(), b.getFarePaise(), b.getId().toString(), "release:reject:" + b.getId());
         }
         return bookingRepo.save(b);
@@ -274,7 +286,7 @@ public class RideBookingService {
         if (!"CONFIRMED".equals(b.getStatus())) {
             throw new BusinessException("INVALID_STATE", "Only CONFIRMED bookings can board", HttpStatus.CONFLICT);
         }
-        if (!b.getPickupPin().equals(pin)) {
+        if (pin == null || !b.getPickupPin().equals(pin.trim())) {
             throw new BusinessException("INVALID_PIN", "4-digit Pickup PIN mismatch", HttpStatus.BAD_REQUEST);
         }
         b.setStatus("BOARDED");
@@ -303,8 +315,7 @@ public class RideBookingService {
             walletFacade.releaseFare(guestId, b.getFarePaise(), b.getId().toString(), "release:cancel:" + b.getId());
         }
         b.setStatus("CANCELLED");
-        r.setAvailableSeats(r.getAvailableSeats() + b.getSeatsBooked());
-        rideRepo.save(r);
+        rideRepo.incrementAvailableSeats(r.getId(), b.getSeatsBooked());
         BookingEntity saved = bookingRepo.save(b);
         events.publishEvent(new BookingCancelledEvent(b.getId(), r.getId(), guestId, r.getHostId(), penaltyPaise));
         return saved;
@@ -324,16 +335,34 @@ public class RideBookingService {
         rideRepo.save(ride);
 
         for (BookingEntity b : bookingRepo.findByRideId(rideId)) {
-            if ("CONFIRMED".equals(b.getStatus()) || "BOARDED".equals(b.getStatus())) {
+            if ("BOARDED".equals(b.getStatus())) {
                 b.setStatus("COMPLETED");
                 bookingRepo.save(b);
                 walletFacade.settleRide(
                         b.getGuestId(), ride.getHostId(), b.getFarePaise(), 0,
                         rideId.toString(), "settle:" + b.getId()
                 );
+            } else if ("CONFIRMED".equals(b.getStatus())) {
+                b.setStatus("NO_SHOW");
+                bookingRepo.save(b);
+                walletFacade.releaseFare(
+                        b.getGuestId(), b.getFarePaise(), b.getId().toString(), "release:noshow:" + b.getId()
+                );
             }
         }
         events.publishEvent(new RideCompletedEvent(rideId, ride.getHostId()));
+    }
+
+    private BookingEntity resolveExistingBooking(BookingEntity saved, UUID guestId, String requestHash) {
+        if (!saved.getGuestId().equals(guestId)
+                || (saved.getPayloadHash() != null && !saved.getPayloadHash().equals(requestHash))) {
+            throw new BusinessException(
+                    "IDEMPOTENCY_CONFLICT",
+                    "Idempotency-Key already used with a different request payload",
+                    HttpStatus.CONFLICT
+            );
+        }
+        return saved;
     }
 
     private String payloadHash(

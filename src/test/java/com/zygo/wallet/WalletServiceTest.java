@@ -12,6 +12,7 @@ import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 
+import java.time.Instant;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
@@ -38,6 +39,22 @@ class WalletServiceTest {
         accounts = new ConcurrentHashMap<>();
         ledgerByKey = new ConcurrentHashMap<>();
 
+        lenient().when(accountRepo.existsById(any(UUID.class)))
+                .thenAnswer(inv -> accounts.containsKey(inv.getArgument(0)));
+        lenient().when(accountRepo.insertIfAbsent(any(UUID.class), any(Instant.class)))
+                .thenAnswer(inv -> {
+                    UUID userId = inv.getArgument(0);
+                    Instant updatedAt = inv.getArgument(1);
+                    WalletAccount created = accounts.computeIfAbsent(userId, id -> {
+                        WalletAccount acc = new WalletAccount();
+                        acc.setUserId(id);
+                        acc.setAvailablePaise(0);
+                        acc.setHeldPaise(0);
+                        acc.setUpdatedAt(updatedAt);
+                        return acc;
+                    });
+                    return created != null ? 1 : 0;
+                });
         lenient().when(accountRepo.findById(any(UUID.class)))
                 .thenAnswer(inv -> Optional.ofNullable(accounts.get(inv.getArgument(0))));
         lenient().when(accountRepo.findByIdForUpdate(any(UUID.class)))

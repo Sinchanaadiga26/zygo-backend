@@ -55,7 +55,8 @@ public class WalletService implements WalletFacade {
         acc.setUpdatedAt(Instant.now());
         accountRepo.save(acc);
 
-        appendLedgerIdempotent(userId, "TOPUP_CREDIT", amountPaise, 0, "PAYMENT", referenceId, idempotencyKey);
+        UUID journalId = UUID.randomUUID();
+        appendLedgerIdempotent(journalId, userId, "TOPUP_CREDIT", amountPaise, 0, "PAYMENT", referenceId, idempotencyKey);
     }
 
     @Override
@@ -76,7 +77,8 @@ public class WalletService implements WalletFacade {
         acc.setUpdatedAt(Instant.now());
         accountRepo.save(acc);
 
-        appendLedgerIdempotent(guestId, "HOLD", amountPaise, 0, "BOOKING", referenceId, idempotencyKey);
+        UUID journalId = UUID.randomUUID();
+        appendLedgerIdempotent(journalId, guestId, "HOLD", amountPaise, 0, "BOOKING", referenceId, idempotencyKey);
     }
 
     @Override
@@ -95,7 +97,8 @@ public class WalletService implements WalletFacade {
         acc.setUpdatedAt(Instant.now());
         accountRepo.save(acc);
 
-        appendLedgerIdempotent(guestId, "RELEASE", release, 0, "BOOKING", referenceId, idempotencyKey);
+        UUID journalId = UUID.randomUUID();
+        appendLedgerIdempotent(journalId, guestId, "RELEASE", release, 0, "BOOKING", referenceId, idempotencyKey);
     }
 
     @Override
@@ -134,8 +137,9 @@ public class WalletService implements WalletFacade {
         host.setUpdatedAt(Instant.now());
         accountRepo.save(host);
 
-        appendLedgerIdempotent(guestId, "SETTLE_DEBIT", farePaise, platformFeePaise, "RIDE", referenceId, guestKey);
-        appendLedgerIdempotent(hostId, "SETTLE_CREDIT", hostCredit, platformFeePaise, "RIDE", referenceId, hostKey);
+        UUID journalId = UUID.randomUUID();
+        appendLedgerIdempotent(journalId, guestId, "SETTLE_DEBIT", farePaise, platformFeePaise, "RIDE", referenceId, guestKey);
+        appendLedgerIdempotent(journalId, hostId, "SETTLE_CREDIT", hostCredit, platformFeePaise, "RIDE", referenceId, hostKey);
     }
 
     @Override
@@ -158,7 +162,8 @@ public class WalletService implements WalletFacade {
         host.setUpdatedAt(Instant.now());
         accountRepo.save(host);
 
-        appendLedgerIdempotent(hostId, "PAYOUT_DEBIT", amountPaise, 0, "UPI_PAYOUT:" + upiId, hostId.toString(), idempotencyKey);
+        UUID journalId = UUID.randomUUID();
+        appendLedgerIdempotent(journalId, hostId, "PAYOUT_DEBIT", amountPaise, 0, "UPI_PAYOUT:" + upiId, hostId.toString(), idempotencyKey);
     }
 
     @Override
@@ -191,11 +196,12 @@ public class WalletService implements WalletFacade {
         host.setUpdatedAt(Instant.now());
         accountRepo.save(host);
 
-        appendLedgerIdempotent(guestId, "PENALTY_DEBIT", penalty, 0, "BOOKING", referenceId, guestKey);
+        UUID journalId = UUID.randomUUID();
+        appendLedgerIdempotent(journalId, guestId, "PENALTY_DEBIT", penalty, 0, "BOOKING", referenceId, guestKey);
         if (refund > 0) {
-            appendLedgerIdempotent(guestId, "RELEASE", refund, 0, "BOOKING", referenceId, idempotencyKey + ":refund");
+            appendLedgerIdempotent(journalId, guestId, "RELEASE", refund, 0, "BOOKING", referenceId, idempotencyKey + ":refund");
         }
-        appendLedgerIdempotent(hostId, "PENALTY_CREDIT", penalty, 0, "BOOKING", referenceId, hostKey);
+        appendLedgerIdempotent(journalId, hostId, "PENALTY_CREDIT", penalty, 0, "BOOKING", referenceId, hostKey);
     }
 
     public WalletAccount getAccount(UUID userId) {
@@ -225,9 +231,18 @@ public class WalletService implements WalletFacade {
         };
     }
 
-    private void appendLedgerIdempotent(UUID accountId, String type, long amount, long fee, String refType, String refId, String idemKey) {
+    private void appendLedgerIdempotent(
+            UUID journalId,
+            UUID accountId,
+            String type,
+            long amount,
+            long fee,
+            String refType,
+            String refId,
+            String idemKey
+    ) {
         try {
-            appendLedger(accountId, type, amount, fee, refType, refId, idemKey);
+            appendLedger(journalId, accountId, type, amount, fee, refType, refId, idemKey);
             ledgerRepo.flush();
         } catch (DataIntegrityViolationException ex) {
             if (!ledgerRepo.existsByIdempotencyKey(idemKey)) {
@@ -236,9 +251,19 @@ public class WalletService implements WalletFacade {
         }
     }
 
-    private void appendLedger(UUID accountId, String type, long amount, long fee, String refType, String refId, String idemKey) {
+    private void appendLedger(
+            UUID journalId,
+            UUID accountId,
+            String type,
+            long amount,
+            long fee,
+            String refType,
+            String refId,
+            String idemKey
+    ) {
         WalletLedgerEntry e = new WalletLedgerEntry();
         e.setId(UUID.randomUUID());
+        e.setJournalId(journalId);
         e.setAccountId(accountId);
         e.setEntryType(type);
         e.setAmountPaise(amount);

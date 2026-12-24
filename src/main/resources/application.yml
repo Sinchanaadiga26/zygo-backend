@@ -50,7 +50,12 @@ zygo:
     razorpay-webhook-secret: ${RAZORPAY_WEBHOOK_SECRET:rzp_test_webhook_secret}
 
 otp:
-    msg91:
-      enabled: ${ZYGO_OTP_MSG91_ENABLED:false}
-      auth-key: ${ZYGO_OTP_MSG91_AUTH_KEY:}
-      template-id: ${ZYGO_OTP_MSG91_TEMPLATE_ID:}
+  msg91:
+    enabled: ${ZYGO_OTP_MSG91_ENABLED:false}
+    auth-key: ${ZYGO_OTP_MSG91_AUTH_KEY:}
+    template-id: ${ZYGO_OTP_MSG91_TEMPLATE_ID:}
+
+app:
+  payouts:
+    reconcile-delay-ms: 60000
+    webhook-secret: ${APP_PAYOUTS_WEBHOOK_SECRET:dev-webhook-secret}

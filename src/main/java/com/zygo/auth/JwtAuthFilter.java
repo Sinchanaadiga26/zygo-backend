@@ -13,6 +13,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.UUID;
 import javax.crypto.SecretKey;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
 import org.springframework.security.core.context.SecurityContextHolder;
@@ -23,15 +24,15 @@ import org.springframework.web.filter.OncePerRequestFilter;
 public class JwtAuthFilter extends OncePerRequestFilter {
 
     private final SecretKey signingKey;
-    private final AuthUserPort authUserPort;
+    private final ObjectProvider<AuthUserPort> authUserPortProvider;
 
     public JwtAuthFilter(
             @Value("${zygo.security.jwt-secret:}") String jwtSecret,
-            AuthUserPort authUserPort
+            ObjectProvider<AuthUserPort> authUserPortProvider
     ) {
         byte[] bytes = (jwtSecret != null ? jwtSecret : "").getBytes(StandardCharsets.UTF_8);
         this.signingKey = bytes.length >= 32 ? Keys.hmacShaKeyFor(bytes) : null;
-        this.authUserPort = authUserPort;
+        this.authUserPortProvider = authUserPortProvider;
     }
 
     @Override
@@ -44,6 +45,11 @@ public class JwtAuthFilter extends OncePerRequestFilter {
         if (header != null && header.startsWith("Bearer ")) {
             if (signingKey == null) {
                 response.sendError(HttpServletResponse.SC_INTERNAL_SERVER_ERROR, "JWT secret not configured");
+                return;
+            }
+            AuthUserPort authUserPort = authUserPortProvider.getIfAvailable();
+            if (authUserPort == null) {
+                response.sendError(HttpServletResponse.SC_UNAUTHORIZED, "AuthUserPort unavailable");
                 return;
             }
             String token = header.substring(7).trim();
